@@ -208,11 +208,19 @@ struct TrigonometricOpConversion : public OpConversionPattern<TrigonometricOp> {
     // Trigonometric ops use a set of common building blocks to convert to real
     // ops. Here we create these building blocks and call into an op-specific
     // implementation in the subclass to combine them.
+    // Evaluate 0.5 * exp(imag) and 0.5 / exp(imag) via exp(0.5 * imag) to avoid
+    // premature overflow of exp(imag) when |imag| is in (log(MAX), log(2*MAX)].
     Value half = arith::ConstantOp::create(
         rewriter, loc, elementType, rewriter.getFloatAttr(elementType, 0.5));
-    Value exp = math::ExpOp::create(rewriter, loc, imag, fmf);
-    Value scaledExp = arith::MulFOp::create(rewriter, loc, half, exp, fmf);
-    Value reciprocalExp = arith::DivFOp::create(rewriter, loc, half, exp, fmf);
+    Value halfImag = arith::MulFOp::create(rewriter, loc, half, imag, fmf);
+    Value expHalf = math::ExpOp::create(rewriter, loc, halfImag, fmf);
+    Value halfExpHalf = arith::MulFOp::create(rewriter, loc, half, expHalf, fmf);
+    Value scaledExp =
+        arith::MulFOp::create(rewriter, loc, halfExpHalf, expHalf, fmf);
+    Value invHalfExpHalf =
+        arith::DivFOp::create(rewriter, loc, half, expHalf, fmf);
+    Value reciprocalExp =
+        arith::DivFOp::create(rewriter, loc, invHalfExpHalf, expHalf, fmf);
     Value sin = math::SinOp::create(rewriter, loc, real, fmf);
     Value cos = math::CosOp::create(rewriter, loc, real, fmf);
 
@@ -251,7 +259,19 @@ struct CosOpConversion : public TrigonometricOpConversion<complex::CosOp> {
     Value resultReal = arith::MulFOp::create(rewriter, loc, sum, cos, fmf);
     Value diff =
         arith::SubFOp::create(rewriter, loc, reciprocalExp, scaledExp, fmf);
-    Value resultImag = arith::MulFOp::create(rewriter, loc, diff, sin, fmf);
+    Value resultImagRaw = arith::MulFOp::create(rewriter, loc, diff, sin, fmf);
+    // Avoid (+-inf) * 0 = NaN when sin(real) == 0, preserving signed zero.
+    Type elemTy = sin.getType();
+    Value zero = arith::ConstantOp::create(
+        rewriter, loc, elemTy, rewriter.getFloatAttr(elemTy, 0.0));
+    Value one = arith::ConstantOp::create(
+        rewriter, loc, elemTy, rewriter.getFloatAttr(elemTy, 1.0));
+    Value sinIsZero = arith::CmpFOp::create(
+        rewriter, loc, arith::CmpFPredicate::OEQ, sin, zero, fmf.getValue());
+    Value diffSign = math::CopySignOp::create(rewriter, loc, one, diff, fmf);
+    Value signedZero = arith::MulFOp::create(rewriter, loc, diffSign, sin, fmf);
+    Value resultImag = arith::SelectOp::create(rewriter, loc, sinIsZero,
+                                               signedZero, resultImagRaw);
     return {resultReal, resultImag};
   }
 };
@@ -639,7 +659,15 @@ struct SinOpConversion : public TrigonometricOpConversion<complex::SinOp> {
     //   Im(sin(x + iy)) = (0.5*t - 0.5/t) * cos x
     Value sum =
         arith::AddFOp::create(rewriter, loc, scaledExp, reciprocalExp, fmf);
-    Value resultReal = arith::MulFOp::create(rewriter, loc, sum, sin, fmf);
+    Value resultRealRaw = arith::MulFOp::create(rewriter, loc, sum, sin, fmf);
+    // Avoid (+inf) * 0 = NaN when sin(real) == 0, preserving signed zero.
+    Type elemTy = sin.getType();
+    Value zero = arith::ConstantOp::create(
+        rewriter, loc, elemTy, rewriter.getFloatAttr(elemTy, 0.0));
+    Value sinIsZero = arith::CmpFOp::create(
+        rewriter, loc, arith::CmpFPredicate::OEQ, sin, zero, fmf.getValue());
+    Value resultReal = arith::SelectOp::create(rewriter, loc, sinIsZero, sin,
+                                               resultRealRaw);
     Value diff =
         arith::SubFOp::create(rewriter, loc, scaledExp, reciprocalExp, fmf);
     Value resultImag = arith::MulFOp::create(rewriter, loc, diff, cos, fmf);
