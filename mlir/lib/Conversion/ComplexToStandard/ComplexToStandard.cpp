@@ -909,6 +909,8 @@ struct TanTanhOpConversion : public OpConversionPattern<Op> {
         imagIsNotFinite =
             arith::CmpFOp::create(b, arith::CmpFPredicate::UGE, absImag, inf);
       }
+      Value realIsZero =
+          arith::CmpFOp::create(b, arith::CmpFPredicate::OEQ, real, zero);
       Value imagIsZero =
           arith::CmpFOp::create(b, arith::CmpFPredicate::OEQ, imag, zero);
 
@@ -928,9 +930,14 @@ struct TanTanhOpConversion : public OpConversionPattern<Op> {
             arith::AndIOp::create(b, absRealIsInf, imagIsNotFinite));
       }
 
+      // Per C99 Annex G.6.2.6, ctanh(+-0 + inf*i) = +-0 + NaN*i (real part
+      // remains +-0 rather than NaN), and when imag == +-0 the sign of zero
+      // is preserved.
       resultReal = arith::SelectOp::create(b, resultRealIsNaN, nan, resultReal);
-      resultImag =
-          arith::SelectOp::create(b, resultImagIsZero, zero, resultImag);
+      resultReal = arith::SelectOp::create(b, realIsZero, real, resultReal);
+      Value signedZeroImag = math::CopySignOp::create(b, zero, imag, fmf);
+      resultImag = arith::SelectOp::create(b, resultImagIsZero, signedZeroImag,
+                                           resultImag);
     }
 
     if constexpr (std::is_same_v<Op, complex::TanOp>) {
