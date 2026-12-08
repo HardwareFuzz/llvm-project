@@ -160,18 +160,11 @@ static LogicalResult convertTanhOp(math::TanhOp op, PatternRewriter &rewriter) {
     return failure();
 
   Location loc = op.getLoc();
-  Value zero = createFloatConst(loc, floatType, 0.0, rewriter, operand);
   Value one = createFloatConst(loc, floatType, 1.0, rewriter, operand);
   Value negTwo = createFloatConst(loc, floatType, -2.0, rewriter, operand);
 
-  // Compute sign(x) = cast<float_type>(x < 0) * (-2) + 1
-  Value isNegative = arith::CmpFOp::create(
-      rewriter, loc, arith::CmpFPredicate::OLT, operand, zero);
-  Value isNegativeFloat =
-      arith::UIToFPOp::create(rewriter, loc, floatType, isNegative);
-  Value isNegativeTimesNegTwo =
-      arith::MulFOp::create(rewriter, loc, isNegativeFloat, negTwo);
-  Value sign = arith::AddFOp::create(rewriter, loc, isNegativeTimesNegTwo, one);
+  // Compute sign(x) = copysign(1.0, x) to preserve -0.0 sign.
+  Value sign = math::CopySignOp::create(rewriter, loc, one, operand);
 
   // Normalize input to positive value: y = sign(x) * x
   Value positiveX = arith::MulFOp::create(rewriter, loc, sign, operand);
@@ -211,11 +204,15 @@ static LogicalResult convertAsinhOp(math::AsinhOp op,
   if (isUnrankedShaped(opType))
     return failure();
 
+  // Use odd symmetry: asinh(x) = copysign(log(|x| + sqrt(|x|^2 + 1)), x)
+  // to avoid (-inf) + (+inf) = NaN and preserve -0.0 sign.
   Value one = createFloatConst(op->getLoc(), opType, 1.0, rewriter, operand);
-  Value fma = math::FmaOp::create(b, operand, operand, one);
+  Value absX = math::AbsFOp::create(b, operand);
+  Value fma = math::FmaOp::create(b, absX, absX, one);
   Value sqrt = math::SqrtOp::create(b, fma);
-  Value add = arith::AddFOp::create(b, operand, sqrt);
-  Value res = math::LogOp::create(b, add);
+  Value add = arith::AddFOp::create(b, absX, sqrt);
+  Value log = math::LogOp::create(b, add);
+  Value res = math::CopySignOp::create(b, log, operand);
   rewriter.replaceOp(op, res);
   return success();
 }
