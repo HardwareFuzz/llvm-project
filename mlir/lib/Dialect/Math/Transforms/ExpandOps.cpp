@@ -437,15 +437,41 @@ static LogicalResult convertPowfOp(math::PowFOp op, PatternRewriter &rewriter) {
       rewriter.replaceOp(op, div);
       return success();
     }
+    const bool allowDirectSqrt = arith::bitEnumContainsAll(
+        op.getFastmath(),
+        arith::FastMathFlags::ninf | arith::FastMathFlags::nsz);
+    auto adjustBaseForHalfPow = [&](Value a) -> Value {
+      if (allowDirectSqrt)
+        return a;
+      // Under IEEE-754, pow(-0.0, +-0.5) == pow(+0.0, +-0.5) and
+      // pow(-inf, +-0.5) == pow(+inf, +-0.5), whereas sqrt/rsqrt(-0.0) keeps
+      // negative sign and sqrt/rsqrt(-inf) yields NaN. Map -0.0 -> +0.0 and
+      // -inf -> +inf via fabs(a) while leaving finite negative values untouched
+      // so they still produce NaN.
+      Value zero = createFloatConst(op->getLoc(), typeA, APFloat::getZero(sem),
+                                    rewriter, a);
+      Value negInf = createFloatConst(
+          op->getLoc(), typeA, APFloat::getInf(sem, /*Negative=*/true),
+          rewriter, a);
+      Value isZero =
+          arith::CmpFOp::create(b, arith::CmpFPredicate::OEQ, a, zero);
+      Value isNegInf =
+          arith::CmpFOp::create(b, arith::CmpFPredicate::OEQ, a, negInf);
+      Value needsAbs = arith::OrIOp::create(b, isZero, isNegInf);
+      Value absA = math::AbsFOp::create(b, a, op.getFastmath());
+      return arith::SelectOp::create(b, needsAbs, absA, a);
+    };
     if (valueB.isExactlyValue(0.5)) {
       // a^(1/2) -> sqrt(a)
-      Value sqrt = math::SqrtOp::create(b, operandA);
+      Value sqrt = math::SqrtOp::create(b, adjustBaseForHalfPow(operandA),
+                                        op.getFastmath());
       rewriter.replaceOp(op, sqrt);
       return success();
     }
     if (valueB.isExactlyValue(-0.5)) {
       // a^(-1/2) -> 1 / sqrt(a)
-      Value rsqrt = math::RsqrtOp::create(b, operandA);
+      Value rsqrt = math::RsqrtOp::create(b, adjustBaseForHalfPow(operandA),
+                                          op.getFastmath());
       rewriter.replaceOp(op, rsqrt);
       return success();
     }
