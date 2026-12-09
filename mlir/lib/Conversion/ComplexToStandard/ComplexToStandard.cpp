@@ -987,14 +987,6 @@ static Value powOpConversionImpl(mlir::ImplicitLocOpBuilder &builder,
   Value negDArgLhs = arith::MulFOp::create(builder, negD, argLhs, fmf);
   Value expNegDArgLhs = math::ExpOp::create(builder, negDArgLhs, fmf);
 
-  Value coeff = arith::MulFOp::create(builder, absToC, expNegDArgLhs, fmf);
-  Value lnAbs = math::LogOp::create(builder, abs, fmf);
-  Value cArgLhs = arith::MulFOp::create(builder, c, argLhs, fmf);
-  Value dLnAbs = arith::MulFOp::create(builder, d, lnAbs, fmf);
-  Value q = arith::AddFOp::create(builder, cArgLhs, dLnAbs, fmf);
-  Value cosQ = math::CosOp::create(builder, q, fmf);
-  Value sinQ = math::SinOp::create(builder, q, fmf);
-
   Value inf = arith::ConstantOp::create(
       builder, elementType,
       builder.getFloatAttr(elementType,
@@ -1003,6 +995,19 @@ static Value powOpConversionImpl(mlir::ImplicitLocOpBuilder &builder,
       builder, elementType, builder.getFloatAttr(elementType, 0.0));
   Value one = arith::ConstantOp::create(builder, elementType,
                                         builder.getFloatAttr(elementType, 1.0));
+  Value dEqZero =
+      arith::CmpFOp::create(builder, arith::CmpFPredicate::OEQ, d, zero, fmf);
+
+  Value coeff = arith::MulFOp::create(builder, absToC, expNegDArgLhs, fmf);
+  Value lnAbs = math::LogOp::create(builder, abs, fmf);
+  Value cArgLhs = arith::MulFOp::create(builder, c, argLhs, fmf);
+  // Avoid 0.0 * (+-inf) = NaN when d == 0 and |lhs| is 0 or +inf.
+  Value dLnAbsRaw = arith::MulFOp::create(builder, d, lnAbs, fmf);
+  Value dLnAbs = arith::SelectOp::create(builder, dEqZero, zero, dLnAbsRaw);
+  Value q = arith::AddFOp::create(builder, cArgLhs, dLnAbs, fmf);
+  Value cosQ = math::CosOp::create(builder, q, fmf);
+  Value sinQ = math::SinOp::create(builder, q, fmf);
+
   Value complexOne = complex::CreateOp::create(builder, type, one, zero);
   Value complexZero = complex::CreateOp::create(builder, type, zero, zero);
   Value complexInf = complex::CreateOp::create(builder, type, inf, zero);
@@ -1013,8 +1018,6 @@ static Value powOpConversionImpl(mlir::ImplicitLocOpBuilder &builder,
   // Nothing's Sign Bit, W. Kahan, Section 10.
   Value absEqZero =
       arith::CmpFOp::create(builder, arith::CmpFPredicate::OEQ, abs, zero, fmf);
-  Value dEqZero =
-      arith::CmpFOp::create(builder, arith::CmpFPredicate::OEQ, d, zero, fmf);
   Value cEqZero =
       arith::CmpFOp::create(builder, arith::CmpFPredicate::OEQ, c, zero, fmf);
   Value bEqZero =
