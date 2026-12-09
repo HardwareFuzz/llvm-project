@@ -115,12 +115,18 @@ static LogicalResult convertSinhOp(math::SinhOp op, PatternRewriter &rewriter) {
   if (isUnrankedShaped(opType))
     return failure();
 
-  Value exp = math::ExpOp::create(b, operand);
-  Value neg = arith::NegFOp::create(b, operand);
-  Value nexp = math::ExpOp::create(b, neg);
-  Value sub = arith::SubFOp::create(b, exp, nexp);
+  // Use |x| and exp(|x| / 2) to avoid overflow when |x| is near log(MAX)
+  // and restore sign via copysign so sinh(-0.0) == -0.0.
   Value half = createFloatConst(op->getLoc(), opType, 0.5, rewriter, operand);
-  Value res = arith::MulFOp::create(b, sub, half);
+  Value absX = math::AbsFOp::create(b, operand);
+  Value halfX = arith::MulFOp::create(b, absX, half);
+  Value t = math::ExpOp::create(b, halfX);
+  Value halfT = arith::MulFOp::create(b, half, t);
+  Value posTerm = arith::MulFOp::create(b, halfT, t);
+  Value invHalfT = arith::DivFOp::create(b, half, t);
+  Value negTerm = arith::DivFOp::create(b, invHalfT, t);
+  Value mag = arith::SubFOp::create(b, posTerm, negTerm);
+  Value res = math::CopySignOp::create(b, mag, operand);
   rewriter.replaceOp(op, res);
   return success();
 }
@@ -134,12 +140,16 @@ static LogicalResult convertCoshOp(math::CoshOp op, PatternRewriter &rewriter) {
   if (isUnrankedShaped(opType))
     return failure();
 
-  Value exp = math::ExpOp::create(b, operand);
-  Value neg = arith::NegFOp::create(b, operand);
-  Value nexp = math::ExpOp::create(b, neg);
-  Value add = arith::AddFOp::create(b, exp, nexp);
+  // Use exp(|x| / 2) to avoid intermediate overflow when |x| is near log(MAX).
   Value half = createFloatConst(op->getLoc(), opType, 0.5, rewriter, operand);
-  Value res = arith::MulFOp::create(b, add, half);
+  Value absX = math::AbsFOp::create(b, operand);
+  Value halfX = arith::MulFOp::create(b, absX, half);
+  Value t = math::ExpOp::create(b, halfX);
+  Value halfT = arith::MulFOp::create(b, half, t);
+  Value posTerm = arith::MulFOp::create(b, halfT, t);
+  Value invHalfT = arith::DivFOp::create(b, half, t);
+  Value negTerm = arith::DivFOp::create(b, invHalfT, t);
+  Value res = arith::AddFOp::create(b, posTerm, negTerm);
   rewriter.replaceOp(op, res);
   return success();
 }
@@ -217,7 +227,7 @@ static LogicalResult convertAsinhOp(math::AsinhOp op,
   return success();
 }
 
-// acosh(float x) -> log(x + sqrt(x**2 - 1))
+// acosh(float x) -> log(x / 4 + sqrt((x - 1) / 4) * sqrt((x + 1) / 4)) + 2 * ln(2)
 static LogicalResult convertAcoshOp(math::AcoshOp op,
                                     PatternRewriter &rewriter) {
   ImplicitLocOpBuilder b(op->getLoc(), rewriter);
@@ -227,12 +237,25 @@ static LogicalResult convertAcoshOp(math::AcoshOp op,
   if (isUnrankedShaped(opType))
     return failure();
 
-  Value negOne =
-      createFloatConst(op->getLoc(), opType, -1.0, rewriter, operand);
-  Value fma = math::FmaOp::create(b, operand, operand, negOne);
-  Value sqrt = math::SqrtOp::create(b, fma);
-  Value add = arith::AddFOp::create(b, operand, sqrt);
-  Value res = math::LogOp::create(b, add);
+  // Evaluate via the quarter-scaled identity
+  //   acosh(x) = log(x / 4 + sqrt((x - 1) / 4) * sqrt((x + 1) / 4)) + 2 * ln(2)
+  // to avoid intermediate overflow across all finite x up to MAX in every IEEE
+  // floating-point format (including f16 65504.0, bf16 MAX, FLT_MAX, and
+  // DBL_MAX) while preserving acosh(1) = +0.0, acosh(x < 1) = NaN, and
+  // acosh(+inf) = +inf.
+  Value quarter =
+      createFloatConst(op->getLoc(), opType, 0.25, rewriter, operand);
+  Value twoLn2 = createFloatConst(op->getLoc(), opType,
+                                  2.0 * llvm::numbers::ln2, rewriter, operand);
+  Value quarterX = arith::MulFOp::create(b, operand, quarter);
+  Value quarterMinus = arith::SubFOp::create(b, quarterX, quarter);
+  Value quarterPlus = arith::AddFOp::create(b, quarterX, quarter);
+  Value sqrtMinus = math::SqrtOp::create(b, quarterMinus);
+  Value sqrtPlus = math::SqrtOp::create(b, quarterPlus);
+  Value sqrtProd = arith::MulFOp::create(b, sqrtMinus, sqrtPlus);
+  Value add = arith::AddFOp::create(b, quarterX, sqrtProd);
+  Value logVal = math::LogOp::create(b, add);
+  Value res = arith::AddFOp::create(b, logVal, twoLn2);
   rewriter.replaceOp(op, res);
   return success();
 }
@@ -254,7 +277,8 @@ static LogicalResult convertAtanhOp(math::AtanhOp op,
   Value div = arith::DivFOp::create(b, add, sub);
   Value log = math::LogOp::create(b, div);
   Value half = createFloatConst(op->getLoc(), opType, 0.5, rewriter, operand);
-  Value res = arith::MulFOp::create(b, log, half);
+  Value mag = arith::MulFOp::create(b, log, half);
+  Value res = math::CopySignOp::create(b, mag, operand);
   rewriter.replaceOp(op, res);
   return success();
 }
