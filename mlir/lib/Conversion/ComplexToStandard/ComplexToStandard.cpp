@@ -97,20 +97,60 @@ struct Atan2OpConversion : public OpConversionPattern<complex::Atan2Op> {
     Value lhs = adaptor.getLhs();
     Value rhs = adaptor.getRhs();
 
-    Value rhsSquared = complex::MulOp::create(b, type, rhs, rhs, fmf);
-    Value lhsSquared = complex::MulOp::create(b, type, lhs, lhs, fmf);
+    Value zero =
+        arith::ConstantOp::create(b, elementType, b.getZeroAttr(elementType));
+    Value one = arith::ConstantOp::create(b, elementType,
+                                          b.getFloatAttr(elementType, 1));
+    Value posInf = arith::ConstantOp::create(
+        b, elementType,
+        b.getFloatAttr(
+            elementType,
+            APFloat::getInf(cast<FloatType>(elementType).getFloatSemantics(),
+                            /*Negative=*/false)));
+
+    // Scale both operands by max(|re(lhs)|, |im(lhs)|, |re(rhs)|, |im(rhs)|)
+    // only when that scale is finite and non-zero, preventing spurious overflow
+    // or underflow in rhs^2 + lhs^2.
+    Value lhsRe = complex::ReOp::create(b, elementType, lhs);
+    Value lhsIm = complex::ImOp::create(b, elementType, lhs);
+    Value rhsRe = complex::ReOp::create(b, elementType, rhs);
+    Value rhsIm = complex::ImOp::create(b, elementType, rhs);
+    Value absLhsRe = math::AbsFOp::create(b, lhsRe, fmf);
+    Value absLhsIm = math::AbsFOp::create(b, lhsIm, fmf);
+    Value absRhsRe = math::AbsFOp::create(b, rhsRe, fmf);
+    Value absRhsIm = math::AbsFOp::create(b, rhsIm, fmf);
+    Value maxLhs = arith::MaximumFOp::create(b, absLhsRe, absLhsIm, fmf);
+    Value maxRhs = arith::MaximumFOp::create(b, absRhsRe, absRhsIm, fmf);
+    Value scale = arith::MaximumFOp::create(b, maxLhs, maxRhs, fmf);
+
+    Value scaleIsZero =
+        arith::CmpFOp::create(b, arith::CmpFPredicate::OEQ, scale, zero);
+    Value scaleIsPos =
+        arith::CmpFOp::create(b, arith::CmpFPredicate::OGT, scale, zero);
+    Value scaleIsFinite =
+        arith::CmpFOp::create(b, arith::CmpFPredicate::OLT, scale, posInf);
+    Value useScale = arith::AndIOp::create(b, scaleIsPos, scaleIsFinite);
+    Value effectiveScale = arith::SelectOp::create(b, useScale, scale, one);
+
+    Value lhsScaled = complex::CreateOp::create(
+        b, type, arith::DivFOp::create(b, lhsRe, effectiveScale, fmf),
+        arith::DivFOp::create(b, lhsIm, effectiveScale, fmf));
+    Value rhsScaled = complex::CreateOp::create(
+        b, type, arith::DivFOp::create(b, rhsRe, effectiveScale, fmf),
+        arith::DivFOp::create(b, rhsIm, effectiveScale, fmf));
+
+    Value rhsSquared =
+        complex::MulOp::create(b, type, rhsScaled, rhsScaled, fmf);
+    Value lhsSquared =
+        complex::MulOp::create(b, type, lhsScaled, lhsScaled, fmf);
     Value rhsSquaredPlusLhsSquared =
         complex::AddOp::create(b, type, rhsSquared, lhsSquared, fmf);
     Value sqrtOfRhsSquaredPlusLhsSquared =
         complex::SqrtOp::create(b, type, rhsSquaredPlusLhsSquared, fmf);
 
-    Value zero =
-        arith::ConstantOp::create(b, elementType, b.getZeroAttr(elementType));
-    Value one = arith::ConstantOp::create(b, elementType,
-                                          b.getFloatAttr(elementType, 1));
     Value i = complex::CreateOp::create(b, type, zero, one);
-    Value iTimesLhs = complex::MulOp::create(b, i, lhs, fmf);
-    Value rhsPlusILhs = complex::AddOp::create(b, rhs, iTimesLhs, fmf);
+    Value iTimesLhs = complex::MulOp::create(b, i, lhsScaled, fmf);
+    Value rhsPlusILhs = complex::AddOp::create(b, rhsScaled, iTimesLhs, fmf);
 
     Value divResult = complex::DivOp::create(
         b, rhsPlusILhs, sqrtOfRhsSquaredPlusLhsSquared, fmf);
@@ -120,7 +160,12 @@ struct Atan2OpConversion : public OpConversionPattern<complex::Atan2Op> {
         b, elementType, b.getFloatAttr(elementType, -1));
     Value negativeI = complex::CreateOp::create(b, type, zero, negativeOne);
 
-    rewriter.replaceOpWithNewOp<complex::MulOp>(op, negativeI, logResult, fmf);
+    Value res = complex::MulOp::create(b, negativeI, logResult, fmf);
+    // For zero inputs (scale == 0), preserve IEEE-754 signed-zero atan2(+-0, +-0)
+    // behavior via real math.atan2(re(y), re(x)) rather than 0/0 NaN or (0, 0).
+    Value zeroAngle = math::Atan2Op::create(b, lhsRe, rhsRe, fmf);
+    Value zeroRes = complex::CreateOp::create(b, type, zeroAngle, zero);
+    rewriter.replaceOpWithNewOp<arith::SelectOp>(op, scaleIsZero, zeroRes, res);
     return success();
   }
 };
