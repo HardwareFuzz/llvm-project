@@ -100,20 +100,32 @@ PowFStrengthReduction::matchAndRewrite(math::PowFOp op,
     return success();
   }
 
+  // Lowering pow(x, +-0.5) to sqrt/rsqrt changes IEEE-754 semantics for -inf
+  // and -0.0 (e.g., pow(-inf, 0.5) == +inf while sqrt(-inf) == NaN, and
+  // pow(-0.0, 0.5) == +0.0 while sqrt(-0.0) == -0.0), so require ninf and nsz.
+  const bool allowSqrtRewrite = arith::bitEnumContainsAll(
+      fmf, arith::FastMathFlags::ninf | arith::FastMathFlags::nsz);
+
   // Replace `pow(x, 0.5)` with `sqrt(x)`.
-  if (isExponentValue(0.5)) {
+  if (allowSqrtRewrite && isExponentValue(0.5)) {
     rewriter.replaceOpWithNewOp<math::SqrtOp>(op, x, fmf);
     return success();
   }
 
   // Replace `pow(x, -0.5)` with `rsqrt(x)`.
-  if (isExponentValue(-0.5)) {
+  if (allowSqrtRewrite && isExponentValue(-0.5)) {
     rewriter.replaceOpWithNewOp<math::RsqrtOp>(op, x, fmf);
     return success();
   }
 
   // Replace `pow(x, 0.75)` with `sqrt(sqrt(x)) * sqrt(x)`.
-  if (isExponentValue(0.75)) {
+  // In addition to -inf/-0.0 semantics, chaining sqrt(sqrt(x)) * sqrt(x)
+  // introduces extra intermediate roundings relative to powf, so also require
+  // afn.
+  const bool allowThreeQuartersRewrite = arith::bitEnumContainsAll(
+      fmf, arith::FastMathFlags::ninf | arith::FastMathFlags::nsz |
+               arith::FastMathFlags::afn);
+  if (allowThreeQuartersRewrite && isExponentValue(0.75)) {
     Value powHalf = math::SqrtOp::create(rewriter, loc, x, fmf);
     Value powQuarter = math::SqrtOp::create(rewriter, loc, powHalf, fmf);
     rewriter.replaceOpWithNewOp<arith::MulFOp>(op, powHalf, powQuarter, fmf);
