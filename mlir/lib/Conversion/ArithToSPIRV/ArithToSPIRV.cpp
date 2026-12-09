@@ -453,12 +453,11 @@ static Value emulateSignedRemainder(Location loc, Value lhs, Value rhs,
   Value rhsAbs = SignedAbsOp::create(builder, loc, type, rhs);
   Value abs = spirv::UModOp::create(builder, loc, lhsAbs, rhsAbs);
 
-  // Fix the sign.
-  Value isPositive;
-  if (lhs == signOperand)
-    isPositive = spirv::IEqualOp::create(builder, loc, lhs, lhsAbs);
-  else
-    isPositive = spirv::IEqualOp::create(builder, loc, rhs, rhsAbs);
+  // Fix the sign. Use signed comparison >= 0 rather than comparing with
+  // SAbs(x), since SAbs(INT_MIN) wraps to INT_MIN in two's complement.
+  Value zero = spirv::ConstantOp::getZero(type, loc, builder);
+  Value isPositive =
+      spirv::SGreaterThanEqualOp::create(builder, loc, signOperand, zero);
   Value absNegate = spirv::SNegateOp::create(builder, loc, type, abs);
   return spirv::SelectOp::create(builder, loc, type, isPositive, abs,
                                  absNegate);
